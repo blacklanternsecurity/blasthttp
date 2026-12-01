@@ -224,7 +224,9 @@ Two ways to issue the same workload — pick whichever matches how you want to c
 | `request_batch(configs, ...)` | `list[BatchResult]` after every request finishes | `results = await ...; for r in results:` | You want the full set in one shot. |
 | `request_batch_stream(configs, ...)` | async iterator of `list[BatchResult]` chunks, in completion order | `async for batch in ...: for r in batch:` | A slow request shouldn't block faster peers behind it; you want to overlap consumer work with in-flight HTTP I/O; partial results are useful before the slowest finishes. |
 
-`request_batch_stream` yields up to 1000 results per chunk, or whatever has accumulated after ~200ms — the timeout flushes partial chunks so the consumer is never starved when results trickle in slowly. Both functions accept the same `(configs, concurrency=50, rate_limit=None)` arguments and respect `set_rate_limit()` identically.
+`request_batch_stream` yields up to `concurrency` results per chunk (at most 1000), or whatever has accumulated after ~200ms — the timeout flushes partial chunks so the consumer is never starved when results trickle in slowly. Both functions accept the same `(configs, concurrency=50, rate_limit=None)` arguments and respect `set_rate_limit()` identically.
+
+A streamed request keeps its concurrency slot until its result is read into a chunk, so a consumer that falls behind slows the batch down instead of letting finished responses pile up. The stream holds at most `concurrency` responses, plus the chunk in hand.
 
 `concurrency` is a number, which caps that one call, or a `blasthttp.ConcurrencyLimit`, which caps every call it is passed to, together. Share one when several batches run at once and should count against a single limit:
 
@@ -235,6 +237,8 @@ await asyncio.gather(
     client.request_batch(second, concurrency=limit),
 )  # at most 50 requests in flight between them
 ```
+
+Read every stream that shares a limit. One left part-read keeps its slots, so the others can't start a request until it's read again.
 
 ### `request()` parameters
 

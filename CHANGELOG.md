@@ -34,6 +34,7 @@ the ladder falling back to `compatibility` on the second handshake.
   or `request_batch_stream()` caps every call it is passed to, together, so a
   caller running several batches at once keeps one limit on what it sends. A
   plain number still caps one call
+- `request_batch_stream()` holds at most `concurrency` responses, in flight or waiting to be read, plus the chunk in hand. A request keeps its slot until its result is read, and a chunk holds at most `concurrency` results (never more than 1000), so a consumer that falls behind slows the batch down rather than having it buffered in memory. Every stream sharing a `ConcurrencyLimit` has to be read, since one left part-read keeps its slots
 - A rate limit never moves the ladder. No profile gets past one, and trying
   another only spends a request on a host that is already counting them. A 429
   still concludes `blocked`, but a product's block markers on it, such as

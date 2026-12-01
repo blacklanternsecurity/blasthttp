@@ -973,9 +973,9 @@ fn to_py_batch_result(r: BatchResult) -> PyBatchResult {
 // ── Streaming batch iterator ──────────────────────────────────────
 
 /// Async iterator exposed to Python for `request_batch_stream`. Each
-/// `__anext__` drains the underlying stream into a batch (up to 1000
-/// items or 200ms — whichever comes first) and returns the batch as a
-/// `list[BatchResult]`. Callers iterate with:
+/// `__anext__` drains the underlying stream into a batch (up to the
+/// concurrency limit, at most 1000 items, or 200ms, whichever comes first)
+/// and returns the batch as a `list[BatchResult]`. Callers iterate with:
 ///
 /// ```text
 /// async for batch in client.request_batch_stream(configs):
@@ -992,6 +992,11 @@ fn to_py_batch_result(r: BatchResult) -> PyBatchResult {
 ///      property: even when results trickle in slowly, partial batches
 ///      flush after 200ms so the consumer is never starved.
 ///
+/// The concurrency cap is about memory. Reading a result into the batch
+/// frees its request's slot for another request, so an uncapped batch would
+/// keep filling while the stream refills behind it. Capped, the batch in
+/// hand and the stream together hold at most twice `concurrency` responses.
+///
 /// Delicate bits (mirrors blastdns's PyBatchIterator — changing these
 /// can deadlock Python's event loop or leak tasks):
 ///   • TokioMutex, not std::sync::Mutex: the guard crosses .await.
@@ -1003,6 +1008,8 @@ fn to_py_batch_result(r: BatchResult) -> PyBatchResult {
 #[pyclass(name = "BatchResultIterator")]
 pub struct PyBatchResultIterator {
     inner: Arc<TokioMutex<Pin<Box<dyn Stream<Item = BatchResult> + Send>>>>,
+    /// The most results one batch holds.
+    max_batch: usize,
 }
 
 #[pymethods]
@@ -1013,6 +1020,7 @@ impl PyBatchResultIterator {
 
     fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
+        let max_batch = self.max_batch;
 
         future_into_py(py, async move {
             let mut stream = inner.lock().await;
@@ -1021,7 +1029,7 @@ impl PyBatchResultIterator {
             let timeout = Duration::from_millis(200);
 
             loop {
-                if batch.len() >= 1000 || (!batch.is_empty() && start.elapsed() >= timeout) {
+                if batch.len() >= max_batch || (!batch.is_empty() && start.elapsed() >= timeout) {
                     return Ok(batch);
                 }
 
@@ -1277,8 +1285,8 @@ impl BlastHTTP {
     /// completion order — a slow request never blocks faster peers
     /// behind it in the input list.
     ///
-    /// Each yielded chunk holds up to 1000 `BatchResult`s or up to ~200ms
-    /// worth, whichever fills first; partial chunks flush on the timeout
+    /// Each yielded chunk holds up to `concurrency` `BatchResult`s (at most
+    /// 1000) or up to ~200ms worth, whichever fills first; partial chunks flush on the timeout
     /// so the consumer is never starved when results trickle in slowly.
     /// The chunked shape is intentional — one boundary-crossing per
     /// chunk amortizes the per-`__anext__` overhead and lets streaming
@@ -1302,7 +1310,11 @@ impl BlastHTTP {
     ///   configs: List of `BatchConfig` objects describing each request.
     ///   concurrency: Maximum simultaneous in-flight requests, default 50.
     ///     A number caps this call alone. A `ConcurrencyLimit` caps every
-    ///     call it is passed to, together.
+    ///     call it is passed to, together. A request keeps its slot until
+    ///     its result is read into a chunk, so this also bounds memory: the
+    ///     stream holds at most `concurrency` responses, plus the chunk in
+    ///     hand. Every stream sharing a `ConcurrencyLimit` has to be read,
+    ///     since one left part-read keeps its slots from the others.
     ///   rate_limit: Optional cap on dispatch rate (requests/sec). `None`
     ///     means no per-call cap. If `set_rate_limit()` is also active on
     ///     the client, the more restrictive (lower RPS) limit wins.
@@ -1315,6 +1327,7 @@ impl BlastHTTP {
         rate_limit: Option<f64>,
     ) -> PyResult<PyBatchResultIterator> {
         let concurrency = concurrency.into_limit();
+        let max_batch = concurrency.size().min(1000);
         let request_configs: Vec<RequestConfig> = configs
             .into_iter()
             .map(|c| c.into_request_config(py))
@@ -1330,6 +1343,7 @@ impl BlastHTTP {
 
         Ok(PyBatchResultIterator {
             inner: Arc::new(TokioMutex::new(Box::pin(stream))),
+            max_batch,
         })
     }
 

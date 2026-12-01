@@ -486,14 +486,14 @@ pub async fn send_batch<C: HttpClient + Send + Sync + 'static>(
 /// doesn't block faster peers that follow it in the input list.
 ///
 /// Architecture: a driver task spawns one tokio task per request and pipes
-/// completed `BatchResult`s into an unbounded mpsc channel; the returned
-/// stream is the receiver end. Each request runs as its own spawned task so
-/// HTTP work keeps progressing while the consumer (e.g. Python) is busy
-/// iterating a returned batch — the same in-flight model as `send_batch`.
+/// each completed `BatchResult` into an mpsc channel; the returned stream is
+/// the receiver end. Each request runs as its own spawned task so HTTP work
+/// keeps progressing while the consumer (e.g. Python) is busy iterating a
+/// returned batch, the same in-flight model as `send_batch`.
 ///
 /// `buffer_unordered` is intentionally avoided: its inner futures only make
 /// progress while the stream is being polled. While Python iterates a
-/// 1000-item batch, no one polls the stream, so 100 in-flight HTTP futures
+/// returned batch, no one polls the stream, so 100 in-flight HTTP futures
 /// would stall — measured at ~3.7× throughput regression. blastdns gets
 /// away with `buffer_unordered` because its actual work runs on persistent
 /// worker tasks queued via crossfire; the stream just multiplexes oneshot
@@ -506,10 +506,17 @@ pub async fn send_batch<C: HttpClient + Send + Sync + 'static>(
 /// `__anext__` (a `future_into_py` block running on the tokio runtime).
 ///
 /// Concurrency is gated *before* spawn by a semaphore acquire on the driver,
-/// so at most `concurrency.size()` requests are in-flight at any time, across
-/// every batch sharing that limit. The rate
-/// limit is taken just before each send, as in `send_batch`. In-flight tasks are NOT cancelled if the consumer drops
-/// the stream — they run to completion and their sends fail silently. This
+/// and a request keeps its slot until its result is read, not just until it
+/// completes. Its response is held in memory, body and all, until then, so at
+/// most `concurrency.size()` responses are held at once, in flight or waiting
+/// to be read, across every batch sharing that limit. A caller that stops
+/// reading stops the batch. So every stream on a shared limit has to be read:
+/// one left part-read keeps its slots, and the others can't start a request
+/// until it's read again.
+///
+/// The rate limit is taken just before each send, as in `send_batch`.
+/// In-flight tasks are NOT cancelled if the consumer drops the stream. They
+/// run to completion, their sends fail silently and their slots free. This
 /// also matches `send_batch`.
 pub fn send_batch_stream<C: HttpClient + Send + Sync + 'static>(
     client: Arc<C>,
@@ -525,7 +532,12 @@ pub fn send_batch_stream<C: HttpClient + Send + Sync + 'static>(
     let sched = Scheduler::new(&configs, concurrency.size);
 
     stream::once(async move {
-        let (tx, rx) = futures::channel::mpsc::unbounded::<BatchResult>();
+        // Each result travels with its request's slot. The channel needs no
+        // bound of its own: every message in it holds a slot.
+        let (tx, rx) = futures::channel::mpsc::unbounded::<(
+            BatchResult,
+            Option<tokio::sync::OwnedSemaphorePermit>,
+        )>();
 
         tokio::spawn(async move {
             for config in configs {
@@ -552,14 +564,14 @@ pub fn send_batch_stream<C: HttpClient + Send + Sync + 'static>(
                         None => semaphore.acquire_owned().await.ok(),
                     };
 
-                    let _permit = permit;
                     // Paced at the send, as in `send_batch`.
                     if let Some(limiter) = limiter {
                         limiter.acquire().await;
                     }
                     let url = config.url.clone();
                     let result = client.send(&config).await;
-                    let _ = tx.unbounded_send(BatchResult { url, result });
+                    // A failed send (the stream was dropped) drops the slot with it.
+                    let _ = tx.unbounded_send((BatchResult { url, result }, permit));
                 });
             }
             // Driver's `tx` clone drops here. Channel closes once every
@@ -567,7 +579,8 @@ pub fn send_batch_stream<C: HttpClient + Send + Sync + 'static>(
             // done), signaling stream end to the consumer.
         });
 
-        rx
+        // The slot frees as the result is read.
+        rx.map(|(result, _slot)| result)
     })
     .flatten()
 }
@@ -868,6 +881,36 @@ mod tests {
             assert_eq!(a.len() + b.len(), 8);
             assert_eq!(client.most.load(Ordering::SeqCst), most, "shared={shared}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_a_stream_nobody_reads_holds_at_most_its_concurrency_in_responses() {
+        // A response the stream has fetched stays in memory, body and all,
+        // until it's read. So when the caller stops reading, the stream has to
+        // stop fetching: a slow caller can't make it hold a whole batch.
+        let client = Arc::new(Recording::new(Duration::from_millis(1)));
+        let configs: Vec<RequestConfig> = (0..200)
+            .map(|i| RequestConfig::new(format!("https://{i}.test/")))
+            .collect();
+        let mut stream = Box::pin(send_batch_stream(
+            client.clone(),
+            configs,
+            ConcurrencyLimit::new(4),
+            None,
+            None,
+        ));
+
+        // The first read starts the batch; after it, nothing reads for a while.
+        stream.next().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let fetched = client.sends.lock().unwrap().len();
+        assert!(
+            fetched <= 1 + 4,
+            "fetched {fetched} responses while the caller had read 1, expected at most 1 + concurrency (4)"
+        );
+
+        // Nothing is lost by waiting: once reading resumes, the rest arrive.
+        assert_eq!(stream.collect::<Vec<_>>().await.len(), 199);
     }
 
     #[tokio::test]
