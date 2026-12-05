@@ -54,7 +54,7 @@ brotli = "9"
 psl = "2.1.224"
 
 # Hashing — response fingerprinting (matches BBOT's hash format)
-murmur3 = "0.5"
+murmur3 = "0.6"
 
 # CLI argument parsing
 clap = { version = "4", features = ["derive"] }
