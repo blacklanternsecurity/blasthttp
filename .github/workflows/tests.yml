@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   python:
-    uses: blacklanternsecurity/release-workflows/.github/workflows/python-tests.yml@4f32510b1cdfe7305aa27daa3f6fd72e4c03c21b # v1.5.0
+    uses: blacklanternsecurity/release-workflows/.github/workflows/python-tests.yml@2c89f8fec9414c1912e66f48f951ebc43d7facd4 # v1.5.1
     with:
       setup-script: scripts/build-openssl.sh
       env: '{"PYO3_USE_ABI3_FORWARD_COMPATIBILITY": "1"}'
