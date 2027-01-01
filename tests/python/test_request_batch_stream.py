@@ -7,24 +7,28 @@ partial batches.
 """
 
 import asyncio
+import contextlib
 import re
 
 import blasthttp
 import pytest_asyncio
 
 
-@pytest_asyncio.fixture
-async def delay_server():
+@contextlib.asynccontextmanager
+async def serve_delays():
     """Minimal HTTP/1.1 server on an ephemeral port.
 
     Responds 200 OK after sleeping `ms` milliseconds, where `ms` is parsed
     from a `GET /delay/<ms>` request line. Sends `Connection: close` so we
     don't have to deal with keep-alive bookkeeping.
 
-    Yields the port; tears down on cleanup.
+    Yields the port and a function returning how many requests have arrived;
+    tears down on exit.
     """
+    served = 0
 
     async def handle(reader, writer):
+        nonlocal served
         try:
             data = b""
             while b"\r\n\r\n" not in data:
@@ -32,6 +36,7 @@ async def delay_server():
                 if not chunk:
                     return
                 data += chunk
+            served += 1
             request_line = data.split(b"\r\n", 1)[0].decode("ascii", "replace")
             m = re.match(r"[A-Z]+ /delay/(\d+) ", request_line)
             ms = int(m.group(1)) if m else 0
@@ -56,10 +61,24 @@ async def delay_server():
     server = await asyncio.start_server(handle, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
     try:
-        yield port
+        yield port, lambda: served
     finally:
         server.close()
         await server.wait_closed()
+
+
+@pytest_asyncio.fixture
+async def delay_server():
+    """The `serve_delays` server's port."""
+    async with serve_delays() as (port, _):
+        yield port
+
+
+@pytest_asyncio.fixture
+async def counting_delay_server():
+    """The `serve_delays` server's port, and how many requests it has received so far."""
+    async with serve_delays() as (port, served):
+        yield port, served
 
 
 async def test_stream_yields_batches_of_batchresults(delay_server):
@@ -145,3 +164,21 @@ async def test_stream_no_timeout_under_load(delay_server):
     assert sum(batch_sizes) == 50
     # 50 fast results in well under 200ms — should land in a single batch.
     assert len(batch_sizes) == 1, f"expected 1 batch, got sizes {batch_sizes}"
+
+
+async def test_stream_never_runs_more_than_its_concurrency_ahead_of_the_caller(counting_delay_server):
+    """A response stays in memory, body and all, from when it's fetched until the caller is done with it.
+    So a chunk holds at most `concurrency` results, and while the caller works through one, the stream
+    fetches at most `concurrency` more."""
+    port, served = counting_delay_server
+    client = blasthttp.BlastHTTP()
+    configs = [blasthttp.BatchConfig(f"http://127.0.0.1:{port}/delay/0") for _ in range(40)]
+
+    taken = 0
+    async for chunk in client.request_batch_stream(configs, concurrency=4):
+        taken += len(chunk)
+        assert len(chunk) <= 4, f"got a chunk of {len(chunk)}, expected at most concurrency (4)"
+        # a caller that's slow with this chunk gives the stream time to run ahead
+        await asyncio.sleep(0.1)
+        assert served() <= taken + 4, f"{served()} fetched with {taken} taken, expected at most {taken} + 4"
+    assert taken == 40
